@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+.env
+.env.*
+# large/licensed model files are supplied separately
+public/models/yolo/*.onnx
