@@ -58,7 +58,9 @@ export async function loadYolo(source, label) {
     }
   }
 
-  async function detect(src, maxBoxes = 25, minScore = 0.3) {
+  // personOnly scores every anchor on the COCO "person" class (index 0) instead of the arg-max class,
+  // so a crawling / camouflaged soldier that the model half-confuses with "dog" or "bear" is still kept.
+  async function detect(src, maxBoxes = 25, minScore = 0.3, personOnly = false) {
     const W = src.width, H = src.height;
     const k = Math.min(S / W, S / H);
     lctx.fillStyle = 'rgb(114,114,114)';
@@ -81,7 +83,7 @@ export async function loadYolo(source, label) {
       const n = out.dims[2];
       for (let i = 0; i < n; i++) {
         let best = 0, cls = -1;
-        for (let c = 0; c < nc; c++) { const v = d[(4 + c) * n + i]; if (v > best) { best = v; cls = c; } }
+        if (personOnly) { best = d[4 * n + i]; cls = 0; } else for (let c = 0; c < nc; c++) { const v = d[(4 + c) * n + i]; if (v > best) { best = v; cls = c; } }
         if (best < minScore) continue;
         const cx = d[i], cy = d[n + i], w = d[2 * n + i], h = d[3 * n + i];
         cands.push({ cls, score: best, box: [(cx - w / 2) / k, (cy - h / 2) / k, w / k, h / k] });
@@ -93,7 +95,7 @@ export async function loadYolo(source, label) {
         const obj = d[o + 4];
         if (obj < minScore) continue;
         let best = 0, cls = -1;
-        for (let c = 0; c < nc; c++) { const v = d[o + 5 + c]; if (v > best) { best = v; cls = c; } }
+        if (personOnly) { best = d[o + 5]; cls = 0; } else for (let c = 0; c < nc; c++) { const v = d[o + 5 + c]; if (v > best) { best = v; cls = c; } }
         const score = obj * best;
         if (score < minScore) continue;
         const [gx, gy, st] = grids[i];

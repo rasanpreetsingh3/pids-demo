@@ -3,11 +3,24 @@ import { engine, pointInPoly, segIntersect, side } from '../sim/engine';
 import { zoneById } from '../sim/layout';
 import { drawRules, fmtTime } from '../render/scene';
 import { useEngine } from '../hooks';
-import { loadDetector, Tracker, CLASS_GROUP, parseYouTubeId } from '../ai/detector';
+import { loadDetector, Tracker, MotionMap, mergeDetections, autoLevels, tileRegion, parseYouTubeId } from '../ai/detector';
 import { loadYolo } from '../ai/yolo';
-
-const YOLO_FILES = ['yolo11m.onnx', 'yolov8m.onnx', 'yolox_m.onnx'];
 import Icon from '../components/Icon';
+
+// Auto-discovery order in public/models/yolo/: the largest (most accurate) model found is used.
+const YOLO_FILES = ['yolox_x.onnx', 'yolox_l.onnx', 'yolo11x.onnx', 'yolov8x.onnx', 'yolo11m.onnx', 'yolov8m.onnx', 'yolox_m.onnx'];
+
+// Crawling / camouflaged people score low, so the detector keeps weak person boxes and the rules decide.
+const DET_MIN_SCORE = 0.15;
+// Inside a red zone the alert threshold is relaxed but must be confirmed over several tracked frames.
+const ZONE_THRESHOLD = 0.4;
+// Share of changed pixels inside a box for it to count as moving (frame differencing).
+const MOTION_MIN = 0.03;
+// Weak, unconfirmed person boxes are not drawn to avoid visual noise.
+const DISPLAY_MIN = 0.3;
+const ZONE_CONFIRM_HITS = 3;
+// A single focus crop that is almost the whole frame adds no resolution, so it is skipped.
+const FOCUS_MIN_GAIN_AREA = 0.6;
 
 const CLIP_FPS = 5;
 const CLIP_PRE = 20;
@@ -16,13 +29,33 @@ const CLIP_POST = 20;
 const nextFrame = () => new Promise((r) => (document.hidden ? setTimeout(r, 60) : requestAnimationFrame(() => r())));
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 
-const DEFAULT_RULES = () => [{ id: engine.newRuleId(), type: 'line', name: 'Virtual Tripwire', points: [[0.05, 0.7], [0.95, 0.7]], direction: 'both', enabled: true }];
+const POSTURE_LABEL = { crawling: 'CRAWLING', crouching: 'CROUCHING', upright: 'PERSON' };
+const alertClass = (t) => (t.posture === 'crawling' ? 'Human (crawling)' : t.posture === 'crouching' ? 'Human (crouching)' : 'Human');
 
 function boxStyle(t) {
-  const pct = `${Math.round(t.score * 100)}%`;
-  if (t.group === 'human') return t.viol ? ['#ef4444', `INTRUDER ${pct}`, false] : ['#f59e0b', `PERSON ${pct}`, false];
-  if (t.group === 'vehicle') return ['#38bdf8', `${t.cls.toUpperCase()} · IGNORED`, true];
-  return t.viol ? ['#ef4444', `${t.cls.toUpperCase()} · ALERT (UNFILTERED)`, false] : ['#22c55e', `${t.cls.toUpperCase()} · FILTERED`, true];
+  const pct = `${Math.round(t.conf * 100)}%`;
+  const label = POSTURE_LABEL[t.posture] || 'PERSON';
+  if (t.viol) return ['#ef4444', `INTRUDER · ${label} ${pct}`, false];
+  return [t.posture === 'crawling' ? '#f97316' : '#f59e0b', `${label} ${pct}`, false];
+}
+
+// Union bounding box of all enabled rules (zones and tripwires), padded, in normalized frame coordinates.
+function focusRect(rules) {
+  const pts = rules.filter((r) => r.enabled).flatMap((r) => r.points);
+  if (!pts.length) return null;
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const pad = 0.05;
+  const x0 = Math.max(0, Math.min(...xs) - pad), y0 = Math.max(0, Math.min(...ys) - pad);
+  const x1 = Math.min(1, Math.max(...xs) + pad), y1 = Math.min(1, Math.max(...ys) + pad);
+  return x1 - x0 > 0.02 && y1 - y0 > 0.02 ? [x0, y0, x1 - x0, y1 - y0] : null;
+}
+
+// Tiles for the small-object boost pass, or [] when it would not add resolution.
+function focusTiles(rules, density) {
+  const r = density > 0 && focusRect(rules);
+  if (!r) return [];
+  const tiles = tileRegion(r, density);
+  return tiles.length === 1 && r[2] * r[3] > FOCUS_MIN_GAIN_AREA ? [] : tiles;
 }
 
 export default function VideoAI() {
@@ -38,8 +71,11 @@ export default function VideoAI() {
   const [running, setRunning] = useState(false);
   const [modelState, setModelState] = useState('idle');
   const [err, setErr] = useState('');
-  const [stats, setStats] = useState({ fps: 0, ms: 0, human: 0, animal: 0, vehicle: 0, backend: '' });
-  const [rules, setRules] = useState(DEFAULT_RULES);
+  const [stats, setStats] = useState({ fps: 0, ms: 0, human: 0, crawling: 0, backend: '' });
+  // Small-object boost: 0 = off, n = up to n×n overlapping tiles over the rule area.
+  const [boost, setBoost] = useState(2);
+  const [enhance, setEnhance] = useState(true);
+  const [rules, setRules] = useState([]);
   const [tool, setTool] = useState('none');
   const [draft, setDraft] = useState([]);
   const [anchor, setAnchor] = useState('auto');
@@ -73,13 +109,16 @@ export default function VideoAI() {
   const streamRef = useRef(null);
   const runningRef = useRef(false);
   const trackerRef = useRef(new Tracker());
+  const motionRef = useRef(new MotionMap());
   const clipBufRef = useRef([]);
   const pendingRef = useRef([]);
   const lastClipRef = useRef(0);
   const hasFrameRef = useRef(false);
   const cursorRef = useRef(null);
   const live = useRef({});
-  live.current = { rules, draft, tool, camId, anchor };
+  const tileCanvasRef = useRef(null);
+  const detCanvasRef = useRef(null);
+  live.current = { rules, draft, tool, camId, anchor, boost, enhance };
 
   const cam = eng.camById.get(camId);
 
@@ -100,12 +139,22 @@ export default function VideoAI() {
     }
     const { rules: rs, draft: dr, tool: tl, camId: cid } = live.current;
     drawRules(ctx, W, H, rs);
+    const tiles = runningRef.current ? focusTiles(rs, live.current.boost) : [];
+    if (tiles.length) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56,189,248,0.55)'; ctx.setLineDash([3, 4]); ctx.lineWidth = 1;
+      for (const t of tiles) ctx.strokeRect(t[0] * W, t[1] * H, t[2] * W, t[3] * H);
+      ctx.font = '600 10px ui-monospace, Menlo, monospace'; ctx.fillStyle = 'rgba(56,189,248,0.9)';
+      const last = tiles[tiles.length - 1];
+      ctx.fillText(`AI FOCUS ×${tiles.length}`, last[0] * W + 4, (last[1] + last[3]) * H - 4);
+      ctx.restore();
+    }
     for (const t of tracks) {
-      if (!t.seen) continue;
+      if (!t.seen || (!t.viol && t.conf < DISPLAY_MIN)) continue;
       const [color, label, dashed] = boxStyle(t);
       const [x, y, w, h] = [t.box[0] * W, t.box[1] * H, t.box[2] * W, t.box[3] * H];
       ctx.save();
-      if (t.group !== 'vehicle' && t.trail.length > 1) {
+      if (t.trail.length > 1) {
         ctx.strokeStyle = color; ctx.globalAlpha = 0.6; ctx.lineWidth = 2;
         ctx.beginPath(); t.trail.forEach(([fx, fy], i) => (i ? ctx.lineTo(fx * W, fy * H) : ctx.moveTo(fx * W, fy * H))); ctx.stroke();
         ctx.globalAlpha = 1;
@@ -145,35 +194,31 @@ export default function VideoAI() {
     const s = engine.settings;
     const hits = [];
     for (const t of tracks) {
-      if (!t.seen || t.hits < 2 || t.group === 'vehicle') continue;
+      if (!t.seen || t.hits < 2 || t.group !== 'human') continue;
       for (const rule of live.current.rules) {
-        if (!rule.enabled) continue;
-        let trig = false;
+        if (!rule.enabled || t.alerted.has(rule.id)) continue;
+        let trig = false, need = s.threshold;
         if (rule.type === 'line') {
           const [a, b] = rule.points;
           if (t.prevFoot && segIntersect(t.prevFoot, t.foot, a, b)) {
             const s0 = side(a, b, t.prevFoot);
             trig = rule.direction === 'both' || (rule.direction === 'forward' && s0 < 0) || (rule.direction === 'reverse' && s0 > 0);
           }
+          if (!trig) continue;
+          // A crossing is a one-off event: consume it even if it is below threshold or disarmed.
+          t.alerted.add(rule.id);
+          if (Math.max(t.conf, t.score) < need) { engine.stats.missed++; continue; }
         } else {
-          const ins = pointInPoly(t.foot[0], t.foot[1], rule.points);
-          if (ins && !t.inside[rule.id]) trig = true;
-          t.inside[rule.id] = ins;
+          // Red zone: alert while the person is inside (also when first seen inside, e.g. already crawling).
+          // The relaxed threshold only applies when real pixel motion confirms it is not a static object.
+          if (!pointInPoly(t.foot[0], t.foot[1], rule.points) || t.hits < ZONE_CONFIRM_HITS) continue;
+          need = t.motion >= MOTION_MIN ? Math.min(s.threshold, ZONE_THRESHOLD) : s.threshold;
+          if (t.conf < need) { if (!t.missed) { t.missed = true; engine.stats.missed++; } continue; }
         }
-        if (!trig || t.alerted.has(rule.id)) continue;
+        if (!s.armed) continue;
         t.alerted.add(rule.id);
-        if (t.group === 'human') {
-          if (t.score < s.threshold) { engine.stats.missed++; continue; }
-          if (!s.armed) continue;
-          t.viol = true;
-          hits.push({ t, rule, cls: 'Human', falseAlarm: false });
-        } else if (s.filters.animal) {
-          engine.stats.suppressed.animal++;
-          engine.logSuppressed(engine.camById.get(live.current.camId), 'animal', `${t.cls} crossed "${rule.name}" (real video)`);
-        } else if (s.armed) {
-          t.viol = true;
-          hits.push({ t, rule, cls: `Animal (${t.cls})`, falseAlarm: true });
-        }
+        t.viol = true;
+        hits.push({ t, rule, cls: alertClass(t), falseAlarm: false });
       }
     }
     return hits;
@@ -211,28 +256,60 @@ export default function VideoAI() {
       fc.getContext('2d').drawImage(video, sx, sy, sw, sh, 0, 0, W, H);
       hasFrameRef.current = true;
       const s = performance.now();
-      const preds = await model.detect(fc, 25, 0.3);
+      // Detection runs on a copy so contrast enhancement does not change the displayed / recorded frame.
+      let detSrc = fc;
+      if (live.current.enhance) {
+        const dc = detCanvasRef.current || (detCanvasRef.current = document.createElement('canvas'));
+        if (dc.width !== W || dc.height !== H) { dc.width = W; dc.height = H; }
+        dc.getContext('2d', { willReadFrequently: true }).drawImage(fc, 0, 0);
+        autoLevels(dc);
+        detSrc = dc;
+      }
+      const preds = await model.detect(detSrc, 25, DET_MIN_SCORE, true);
+      let dets = preds
+        .filter((p) => p.class === 'person')
+        .map((p) => ({ group: 'human', cls: 'person', score: p.score, box: [p.bbox[0] / W, p.bbox[1] / H, p.bbox[2] / W, p.bbox[3] / H] }));
+      // Small-object boost (tiled / SAHI-style): re-run the model on overlapping tiles of the rule area,
+      // cut from the full-resolution source, so small, distant or crawling people get far more pixels.
+      const tiles = focusTiles(live.current.rules, live.current.boost);
+      if (tiles.length) {
+        const tc = tileCanvasRef.current || (tileCanvasRef.current = document.createElement('canvas'));
+        for (const tl of tiles) {
+          if (!runningRef.current) break;
+          const tx = sx + tl[0] * sw, ty = sy + tl[1] * sh, tw = tl[2] * sw, th = tl[3] * sh;
+          const k = 640 / Math.max(tw, th);
+          const cw = Math.max(1, Math.round(tw * k)), ch = Math.max(1, Math.round(th * k));
+          if (tc.width !== cw || tc.height !== ch) { tc.width = cw; tc.height = ch; }
+          tc.getContext('2d', { willReadFrequently: true }).drawImage(video, tx, ty, tw, th, 0, 0, cw, ch);
+          if (live.current.enhance) autoLevels(tc);
+          const tp = await model.detect(tc, 25, DET_MIN_SCORE, true);
+          for (const p of tp) {
+            if (p.class !== 'person') continue;
+            dets.push({ group: 'human', cls: 'person', score: p.score, box: [tl[0] + (p.bbox[0] / cw) * tl[2], tl[1] + (p.bbox[1] / ch) * tl[3], (p.bbox[2] / cw) * tl[2], (p.bbox[3] / ch) * tl[3]] });
+          }
+        }
+        dets = mergeDetections(dets);
+      }
       msSum += performance.now() - s;
       if (!runningRef.current) break;
       const now = Date.now();
-      const dets = preds
-        .filter((p) => CLASS_GROUP[p.class])
-        .map((p) => ({ group: CLASS_GROUP[p.class], cls: p.class, score: p.score, box: [p.bbox[0] / W, p.bbox[1] / H, p.bbox[2] / W, p.bbox[3] / H] }));
-      const tracks = trackerRef.current.update(dets, now, live.current.anchor);
+      const tracks = trackerRef.current.update(dets, now, live.current.anchor, W / H);
+      motionRef.current.update(fc);
+      for (const t of tracks) if (t.seen) t.motion = t.motion * 0.5 + motionRef.current.fraction(t.box) * 0.5;
       const hits = evaluate(tracks);
       render(tracks);
       if (hits.length) {
         const snapshot = aiCanvasRef.current.toDataURL('image/jpeg', 0.85);
         for (const h of hits) {
-          const a = engine.raiseVideoAlert({ camId: live.current.camId, ruleId: h.rule.id, ruleName: h.rule.name, ruleType: h.rule.type, cls: h.cls, conf: h.t.score, falseAlarm: h.falseAlarm, snapshot });
+          const a = engine.raiseVideoAlert({ camId: live.current.camId, ruleId: h.rule.id, ruleName: h.rule.name, ruleType: h.rule.type, cls: h.cls, conf: h.t.conf, falseAlarm: h.falseAlarm, snapshot });
           pendingRef.current.push({ id: a.id, images: [...clipBufRef.current], trigger: clipBufRef.current.length, remaining: CLIP_POST });
         }
       }
       recordClipFrame(now);
       frames++;
       if (performance.now() - t0 > 1000) {
-        const seen = tracks.filter((t) => t.seen);
-        setStats((st) => ({ ...st, fps: frames / ((performance.now() - t0) / 1000), ms: msSum / frames, human: seen.filter((t) => t.group === 'human').length, animal: seen.filter((t) => t.group === 'animal').length, vehicle: seen.filter((t) => t.group === 'vehicle').length }));
+        const seen = tracks.filter((t) => t.seen && (t.viol || t.conf >= DISPLAY_MIN));
+        setStats((st) => ({ ...st, fps: frames / ((performance.now() - t0) / 1000), ms: msSum / frames, human: seen.length, crawling: seen.filter((t) => t.posture === 'crawling').length }));
         frames = 0; msSum = 0; t0 = performance.now();
       }
       await nextFrame();
@@ -332,6 +409,7 @@ export default function VideoAI() {
         await video.play();
       }
       trackerRef.current = new Tracker();
+      motionRef.current = new MotionMap();
       clipBufRef.current = [];
       runningRef.current = true;
       setRunning(true);
@@ -390,11 +468,11 @@ export default function VideoAI() {
           <span>Model</span>
           <select value={modelSel} disabled={running} onChange={(e) => { setModelSel(e.target.value); setModelState('idle'); }} aria-label="Detection model">
             <option value="coco">COCO-SSD (fast, bundled)</option>
-            <option value="yolo">YOLO medium (ONNX, more accurate)</option>
+            <option value="yolo">YOLO high-accuracy (ONNX: YOLOX-X / L, YOLO11x …)</option>
           </select>
         </label>
         {modelSel === 'yolo' && (
-          <label className="btn small" title="Load a YOLOv8m / YOLO11m / YOLOX-m .onnx file from disk">
+          <label className="btn small" title="Load a YOLOX-X / YOLOX-L / YOLO11x / YOLOv8x (or medium) .onnx file from disk">
             {yoloFile ? yoloFile.name : 'Load .onnx'}
             <input type="file" accept=".onnx" hidden disabled={running} onChange={(e) => { const f = e.target.files?.[0]; if (f) { setYoloFile(f); setModelState('idle'); } }} />
           </label>
@@ -481,7 +559,7 @@ export default function VideoAI() {
           {source === 'webcam' && (
             <>
               <video ref={srcVideoRef} className="src-video" muted playsInline />
-              <p className="muted small mt">Walk across the tripwire in front of the camera to trigger a real alert.</p>
+              <p className="muted small mt">Draw a zone or tripwire on the AI view, then walk into it in front of the camera to trigger a real alert.</p>
             </>
           )}
         </section>
@@ -493,7 +571,6 @@ export default function VideoAI() {
               <button className={tool === 'line' ? 'on' : ''} onClick={() => { setTool(tool === 'line' ? 'none' : 'line'); setDraft([]); }}>+ Line</button>
               <button className={tool === 'zone' ? 'on' : ''} onClick={() => { setTool(tool === 'zone' ? 'none' : 'zone'); setDraft([]); }}>+ Zone</button>
               <button onClick={() => { setRules([]); setDraft([]); }}>Clear</button>
-              <button onClick={() => { setRules(DEFAULT_RULES()); setDraft([]); }}>Default</button>
             </div>
           </div>
           <canvas
@@ -513,8 +590,19 @@ export default function VideoAI() {
                 <option value="center">Body centre (close-up / webcam)</option>
               </select>
             </label>
+            <label className="select-chip" title="Re-scan the zone / tripwire area in overlapping hi-res tiles to catch small, distant or crawling people (slower)">
+              <span>Small-object boost</span>
+              <select value={boost} onChange={(e) => setBoost(Number(e.target.value))} aria-label="Small-object boost">
+                <option value={0}>Off</option>
+                <option value={2}>2×2 tiles</option>
+                <option value={3}>3×3 tiles (multi-camera grid / far)</option>
+              </select>
+            </label>
+            <label className="check" title="Auto-stretch contrast of washed-out, hazy or low-light footage before detection">
+              <input type="checkbox" checked={enhance} onChange={(e) => setEnhance(e.target.checked)} /> Auto contrast
+            </label>
             <span>{stats.fps.toFixed(1)} fps</span><span>{Number.isFinite(stats.ms) ? Math.round(stats.ms) : 0} ms/frame</span>
-            <span className="text-warn">{stats.human} person</span><span style={{ color: '#22c55e' }}>{stats.animal} animal</span><span style={{ color: '#38bdf8' }}>{stats.vehicle} vehicle</span>
+            <span className="text-warn">{stats.human} person</span><span style={{ color: '#f97316' }}>{stats.crawling} crawling</span>
           </div>
           <ul className="rule-list mt">
             {rules.map((r) => (
@@ -539,11 +627,13 @@ export default function VideoAI() {
       <section className="panel">
         <div className="panel-head"><h3>How this works</h3></div>
         <ul className="checklist">
-          <li>Real object detection runs in the browser: TensorFlow.js COCO-SSD (bundled) or a YOLO medium ONNX model (YOLOv8m / YOLO11m / YOLOX-m) on WebGPU. No cloud is used.</li>
-          <li>Each detection is tracked across frames. A <b>person</b> whose feet cross a tripwire or enter a zone raises an alert as {cam ? `${cam.id} (${zoneById[cam.zone].name})` : camId}.</li>
-          <li>Animals are classified and filtered out unless you switch the animal filter off on the AI Settings page. Vehicles are ignored.</li>
+          <li>Real object detection runs in the browser: TensorFlow.js COCO-SSD (bundled) or a high-accuracy YOLO ONNX model (YOLOX-X / YOLOX-L, YOLO11x / YOLOv8x, or medium) on WebGPU. The largest model in <code>public/models/yolo/</code> is picked automatically. No cloud is used.</li>
+          <li>Only <b>people</b> are detected. With YOLO, every candidate is scored on the person class directly, so a camouflaged or crawling soldier the model half-mistakes for an animal is still caught. Animals and vehicles are ignored.</li>
+          <li><b>Red zones:</b> draw them with <b>+ Zone</b> (no rules exist by default, so nothing alerts until you draw one). Small-object boost re-scans the rule area in overlapping full-resolution tiles, so small, distant or crawling people get far more pixels. Auto contrast stretches washed-out or hazy footage before detection. Inside a zone the confidence needed drops to {Math.round(ZONE_THRESHOLD * 100)}% (or the AI Settings threshold if lower) but must hold (smoothed) over {ZONE_CONFIRM_HITS}+ tracked frames <b>and</b> the box must show real motion. Static objects that look like a person (furniture, rocks) need the full AI Settings threshold. People already inside when first seen also alert.</li>
+          <li>Posture is classified from the tracked box shape: <b>crawling</b> (wider than tall), crouching or upright. Crawling intruders are tagged <b>Human (crawling)</b> on the alert.</li>
+          <li>A person whose feet cross a tripwire or are inside a zone raises an alert as {cam ? `${cam.id} (${zoneById[cam.zone].name})` : camId}.</li>
           <li>Each alert stores a snapshot and a clip from 4 seconds before to 4 seconds after. Review them under Alerts & Evidence.</li>
-          <li>The confidence threshold, armed/disarmed state and filters from AI Settings apply here too.</li>
+          <li>The confidence threshold and armed/disarmed state from AI Settings apply here too.</li>
         </ul>
       </section>
     </div>

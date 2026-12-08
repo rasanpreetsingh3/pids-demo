@@ -334,7 +334,7 @@ export class Engine {
   // ---------- alerts from real video analytics ----------
   raiseVideoAlert({ camId, ruleId, ruleName, ruleType, cls, conf, falseAlarm = false, snapshot }) {
     const cam = this.camById.get(camId);
-    if (cls === 'Human') this.stats.humans++;
+    if (cls.startsWith('Human')) this.stats.humans++;
     const a = {
       id: `ALT-${String(++this.alertSeq).padStart(5, '0')}`,
       camId: cam.id, camName: cam.name, zone: cam.zone, nvr: cam.nvr,
