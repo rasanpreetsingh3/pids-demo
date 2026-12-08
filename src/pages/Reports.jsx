@@ -22,7 +22,7 @@ function StackedBars({ data, height = 220 }) {
     <svg viewBox={`0 0 ${W} ${H}`} className="chart" role="img" aria-label="Alerts per day">
       {[0, 0.5, 1].map((f) => (
         <g key={f}>
-          <line x1={pad} x2={W} y1={H - 20 - (H - 40) * f} y2={H - 20 - (H - 40) * f} stroke="#1e2a36" />
+          <line x1={pad} x2={W} y1={H - 20 - (H - 40) * f} y2={H - 20 - (H - 40) * f} stroke="var(--border-subtle)" />
           <text x={pad - 6} y={H - 16 - (H - 40) * f} textAnchor="end" className="axis">{Math.round(max * f)}</text>
         </g>
       ))}

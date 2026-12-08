@@ -25,7 +25,7 @@ export const ZONES = [
   { id: 'Z4', name: 'South Sector / Main Gate', short: 'South', color: '#fb923c' },
   { id: 'Z5', name: 'South-West Sector', short: 'SW', color: '#facc15' },
   { id: 'Z6', name: 'West Sector', short: 'West', color: '#4ade80' },
-  { id: 'Z7', name: 'Runway & Taxiway', short: 'Runway', color: '#e2e8f0' },
+  { id: 'Z7', name: 'Runway & Taxiway', short: 'Runway', color: '#64748b' },
   { id: 'Z8', name: 'Ammunition Storage Point', short: 'ASP', color: '#f87171' },
   { id: 'Z9', name: 'Technical Area', short: 'Tech', color: '#2dd4bf' },
   { id: 'Z10', name: 'Admin & Domestic (Non-PIDS)', short: 'Admin', color: '#94a3b8' },

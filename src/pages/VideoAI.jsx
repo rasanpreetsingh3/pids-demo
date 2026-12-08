@@ -27,12 +27,12 @@ function boxStyle(t) {
 
 export default function VideoAI() {
   const eng = useEngine();
-  const [source, setSource] = useState('youtube');
+  const [source, setSource] = useState('ipcam');
   const [ytInput, setYtInput] = useState('');
   const [ytId, setYtId] = useState('');
   const [fileUrl, setFileUrl] = useState('');
   const [fileName, setFileName] = useState('');
-  const [camUrl, setCamUrl] = useState('');
+  const [camUrl, setCamUrl] = useState(() => localStorage.getItem('pids_cam_url') || '');
   const [camSrc, setCamSrc] = useState('');
   const [camId, setCamId] = useState('CAM-012');
   const [running, setRunning] = useState(false);
@@ -46,6 +46,23 @@ export default function VideoAI() {
   const [modelSel, setModelSel] = useState('coco');
   const [yoloFile, setYoloFile] = useState(null);
   const modelCache = useRef({});
+
+  useEffect(() => {
+    if (!navigator.gpu) return;
+    let alive = true;
+    (async () => {
+      for (const f of YOLO_FILES) {
+        try {
+          const r = await fetch(`/models/yolo/${f}`, { method: 'HEAD' });
+          if (r.ok && !(r.headers.get('content-type') || '').includes('text/html')) {
+            if (alive) setModelSel('yolo');
+            break;
+          }
+        } catch { /* ignore */ }
+      }
+    })();
+    return () => { alive = false; };
+  }, []);
 
   const srcVideoRef = useRef(null);
   const imgRef = useRef(null);
@@ -293,10 +310,16 @@ export default function VideoAI() {
         video.srcObject = stream;
         await video.play();
       } else if (source === 'ipcam') {
-        if (!camSrc) { setErr('Enter the camera URL and click Connect first.'); return; }
+        const v = camUrl.trim();
+        if (!camSrc) {
+          if (!/^(https?|rtsp):\/\//i.test(v)) { setErr('Enter a valid camera URL starting with http://, https:// or rtsp:// first.'); return; }
+          localStorage.setItem('pids_cam_url', v);
+          setCamSrc(`/camproxy?url=${encodeURIComponent(v)}&t=${Date.now()}`);
+          await new Promise((r) => setTimeout(r, 50));
+        }
         video = imgRef.current;
-        for (let i = 0; i < 100 && !(video?.naturalWidth > 0); i++) await new Promise((r) => setTimeout(r, 100));
-        if (!(video?.naturalWidth > 0)) { setErr('No picture from the camera yet. Check the URL, Wi-Fi connection and credentials.'); return; }
+        for (let i = 0; i < 150 && !(video?.naturalWidth > 0); i++) await new Promise((r) => setTimeout(r, 100));
+        if (!(video?.naturalWidth > 0)) { setErr('No picture from the camera yet. Check the URL, LAN connection, credentials, or close any player holding the only stream slot.'); return; }
       } else if (source === 'webcam') {
         const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 }, audio: false });
         streamRef.current = stream;
@@ -397,13 +420,21 @@ export default function VideoAI() {
                 if (!/^(https?|rtsp):\/\//i.test(v)) { setErr('Camera URL must start with http://, https:// or rtsp://'); return; }
                 setErr('');
                 hasFrameRef.current = false;
+                localStorage.setItem('pids_cam_url', v);
                 setCamSrc(`/camproxy?url=${encodeURIComponent(v)}&t=${Date.now()}`);
               }}>
                 <input className="grow" placeholder="http://192.168.1.50:8080/video  or  rtsp://user:pass@192.168.1.64:554/…" value={camUrl} onChange={(e) => setCamUrl(e.target.value)} aria-label="Camera URL" />
                 <button className="btn" type="submit">Connect</button>
               </form>
               {camSrc
-                ? <img ref={imgRef} src={camSrc} className="src-video" alt="Live IP camera" onError={() => setErr('Could not load the camera stream. Check the IP address, port, path and that this laptop is on the same Wi-Fi/LAN.')} />
+                ? <img ref={imgRef} src={camSrc} className="src-video" alt="Live IP camera" onError={async () => {
+                  let msg = 'Could not load the camera stream. Check the IP address, port, path and LAN connection.';
+                  try {
+                    const r = await fetch(camSrc, { signal: AbortSignal.timeout(3000) });
+                    if (!r.ok) { const t = await r.text(); if (t) msg = t; }
+                  } catch { /* keep fallback */ }
+                  setErr(msg);
+                }} />
                 : <div className="yt-empty">Enter the camera's stream URL and click Connect</div>}
               <ul className="muted small mt ip-help">
                 <li><b>Phone as camera:</b> install an IP-camera app such as “IP Webcam” (Android) on the same Wi-Fi → <code>http://&lt;phone-ip&gt;:8080/video</code></li>

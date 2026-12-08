@@ -4,7 +4,7 @@ import { MAP_W, MAP_H, PERIMETER, FACILITIES, LANDMARKS, ZONES, zoneById } from 
 import Icon from './Icon';
 
 const FILL = {
-  runway: '#2a3038', taxi: '#2a3038', apron: '#323a44', bldg: '#3b4654', asp: '#3a1f24', fuel: '#3a3320', admin: '#22303d', domestic: '#22303d',
+  runway: '#334155', taxi: '#334155', apron: '#475569', bldg: '#64748b', asp: '#991b1b', fuel: '#92400e', admin: '#475569', domestic: '#475569',
 };
 const STROKE = { asp: '#f87171', fuel: '#facc15' };
 
@@ -99,12 +99,12 @@ export default function StationMap({ selectedCamId, onSelectCam, zoneFilter = 'a
       >
         <defs>
           <pattern id="grid" width="50" height="50" patternUnits="userSpaceOnUse">
-            <path d="M50 0H0V50" fill="none" stroke="#16222c" strokeWidth="1" />
+            <path d="M50 0H0V50" fill="none" stroke="var(--map-grid)" strokeWidth="1" />
           </pattern>
         </defs>
-        <rect x={-500} y={-500} width={MAP_W + 1000} height={MAP_H + 1000} fill="#0a1218" />
+        <rect x={-500} y={-500} width={MAP_W + 1000} height={MAP_H + 1000} fill="var(--map-bg)" />
         <rect x={-500} y={-500} width={MAP_W + 1000} height={MAP_H + 1000} fill="url(#grid)" />
-        <polygon points={PERIMETER.map((p) => p.join(',')).join(' ')} fill="#0f1d17" stroke="none" />
+        <polygon points={PERIMETER.map((p) => p.join(',')).join(' ')} fill="var(--map-land)" stroke="none" />
         {PERIMETER.map((p, i) => {
           const q = PERIMETER[(i + 1) % PERIMETER.length];
           const z = ['Z1', 'Z1', 'Z2', 'Z2', 'Z3', 'Z3', 'Z4', 'Z5', 'Z6', 'Z6'][i];
@@ -135,15 +135,15 @@ export default function StationMap({ selectedCamId, onSelectCam, zoneFilter = 'a
               <title>{`${c.id} · ${c.name}\n${zoneById[c.zone].name}\n${c.pids ? 'PIDS enabled' : 'Non-PIDS (recording only)'} · ${c.status}`}</title>
               {st === 'new' && <circle cx={c.x} cy={c.y} r={r * 2} className="pulse" />}
               <circle cx={c.x} cy={c.y} r={r + 4} fill="transparent" />
-              <circle cx={c.x} cy={c.y} r={st ? r * 1.3 : r} fill={st === 'new' ? '#ef4444' : st === 'ack' ? '#f59e0b' : c.pids ? fill : '#0a1218'} stroke={c.pids ? '#0a1218' : fill} strokeWidth={c.pids ? 1 : 1.5} />
-              {selectedCamId === c.id && <circle cx={c.x} cy={c.y} r={r * 2.6} fill="none" stroke="#f8fafc" strokeWidth={1.5} />}
+              <circle cx={c.x} cy={c.y} r={st ? r * 1.3 : r} fill={st === 'new' ? '#ef4444' : st === 'ack' ? '#f59e0b' : c.pids ? fill : 'var(--map-bg)'} stroke={c.pids ? 'var(--map-bg)' : fill} strokeWidth={c.pids ? 1 : 1.5} />
+              {selectedCamId === c.id && <circle cx={c.x} cy={c.y} r={r * 2.6} fill="none" stroke="var(--text)" strokeWidth={1.5} />}
               {zoomed && <text x={c.x + 5} y={c.y - 4} className="cam-label">{c.id.slice(4)}</text>}
             </g>
           );
         })}
         {!compact && (
           <g transform={`translate(${MAP_W - 50},${MAP_H - 60})`}>
-            <polygon points="0,-22 7,0 0,-5 -7,0" fill="#e2e8f0" />
+            <polygon points="0,-22 7,0 0,-5 -7,0" fill="var(--text)" />
             <text x={0} y={14} textAnchor="middle" className="map-label">N</text>
           </g>
         )}

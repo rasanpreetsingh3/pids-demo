@@ -97,6 +97,12 @@ export default function App() {
   const [route, setRoute] = useState(parseHash);
   const [menuOpen, setMenuOpen] = useState(false);
   const [popup, setPopup] = useState(null);
+  const [theme, setTheme] = useState(() => localStorage.getItem('pids_theme') || 'light');
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('pids_theme', theme);
+  }, [theme]);
 
   useEffect(() => {
     engine.start();
@@ -174,6 +180,9 @@ export default function App() {
                 <option value="fog">Fog</option>
               </select>
             </label>
+            <button className="btn icon-btn ghost" onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))} aria-label="Toggle light/dark theme" title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}>
+              <Icon name={theme === 'light' ? 'moon' : 'sun'} />
+            </button>
             <button className="btn icon-btn ghost" onClick={() => { unlockAudio(); engine.update({ sound: !s.sound }); }} aria-label="Toggle sound" title="Audio alerts">
               <Icon name={s.sound ? 'sound' : 'mute'} />
             </button>

@@ -13,7 +13,7 @@ function isPrivate(ip) {
     return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
   }
   const v = ip.toLowerCase();
-  return v === '::1' || v.startsWith('fc') || v.startsWith('fd') || v.startsWith('fe80') || v.startsWith('::ffff:') && isPrivate(v.slice(7));
+  return v === '::1' || v.startsWith('fc') || v.startsWith('fd') || v.startsWith('fe80') || (v.startsWith('::ffff:') && isPrivate(v.slice(7)));
 }
 
 async function validate(raw) {
@@ -27,26 +27,72 @@ async function validate(raw) {
   return { u };
 }
 
+function startRtsp(u, req, res, transport = 'tcp') {
+  const ff = spawn('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error',
+    '-hwaccel', 'auto',
+    '-rtsp_transport', transport,
+    '-analyzeduration', '1000000',
+    '-probesize', '1000000',
+    '-i', u.href,
+    '-an',
+    '-vf', "scale='min(960,iw)':-2",
+    '-q:v', '5',
+    '-f', 'mpjpeg',
+    '-boundary_tag', 'ffmpeg',
+    'pipe:1',
+  ]);
+  let started = false;
+  let closedByClient = false;
+  let errText = '';
+  const kill = () => {
+    closedByClient = true;
+    if (!ff.killed) ff.kill();
+  };
+  req.on('close', kill);
+  res.on('close', kill);
+
+  ff.on('error', () => {
+    req.off('close', kill);
+    res.off('close', kill);
+    if (!res.headersSent) { res.statusCode = 500; res.end('ffmpeg not available'); }
+  });
+  ff.stderr.on('data', (d) => { errText += d; });
+  ff.stdout.on('data', (chunk) => {
+    if (!started) {
+      started = true;
+      if (!res.headersSent) {
+        res.setHeader('Content-Type', 'multipart/x-mixed-replace;boundary=ffmpeg');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.flushHeaders();
+      }
+    }
+    res.write(chunk);
+  });
+  ff.on('close', () => {
+    req.off('close', kill);
+    res.off('close', kill);
+    if (closedByClient) { if (!res.writableEnded) res.end(); return; }
+    if (!started && transport === 'tcp') {
+      startRtsp(u, req, res, 'udp');
+      return;
+    }
+    if (!started && !res.headersSent) {
+      res.statusCode = 502;
+      res.end(`Could not open RTSP stream: ${errText.slice(0, 300) || 'no video frames received'}`);
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+}
+
 async function handler(req, res) {
   const target = new URL(req.url, 'http://x').searchParams.get('url');
   const { u, error } = await validate(target || '');
   if (error) { res.statusCode = 400; res.end(error); return; }
 
   if (u.protocol === 'rtsp:') {
-    const ff = spawn('ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-rtsp_transport', 'tcp', '-i', u.href,
-      '-an', '-vf', 'scale=960:-2', '-r', '10', '-q:v', '6', '-f', 'mpjpeg', '-boundary_tag', 'ffmpeg', 'pipe:1',
-    ]);
-    let started = false;
-    ff.stdout.once('data', () => { started = true; });
-    ff.on('error', () => { if (!res.headersSent) { res.statusCode = 500; res.end('ffmpeg not available'); } });
-    let errText = '';
-    ff.stderr.on('data', (d) => { errText += d; });
-    ff.on('close', () => { if (!started && !res.headersSent) { res.statusCode = 502; res.end(`Could not open RTSP stream: ${errText.slice(0, 300)}`); } else res.end(); });
-    res.setHeader('Content-Type', 'multipart/x-mixed-replace;boundary=ffmpeg');
-    res.setHeader('Cache-Control', 'no-cache');
-    ff.stdout.on('data', (chunk) => { if (!res.headersSent) res.flushHeaders(); res.write(chunk); });
-    req.on('close', () => ff.kill('SIGKILL'));
+    startRtsp(u, req, res, 'tcp');
     return;
   }
 
@@ -72,7 +118,7 @@ async function handler(req, res) {
 
 export default function camProxy() {
   const mount = (server) => {
-    server.middlewares.use('/camproxy', (req, res) => { handler(req, res).catch(() => { res.statusCode = 500; res.end('Proxy error'); }); });
+    server.middlewares.use('/camproxy', (req, res) => { handler(req, res).catch(() => { if (!res.headersSent) { res.statusCode = 500; res.end('Proxy error'); } }); });
   };
   return { name: 'cam-proxy', configureServer: mount, configurePreviewServer: mount };
 }
